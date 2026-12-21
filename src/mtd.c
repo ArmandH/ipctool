@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <regex.h>
 #include <stdint.h>
@@ -890,19 +891,62 @@ bool mtd_write(int mtd, uint32_t offset, uint32_t erasesize, const char *data,
     }
 
     bool res = false;
-    if (mtd_erase_block(fd, offset, erasesize)) {
-        fprintf(stderr, "Fail to erase +0x%x\n", offset);
+    struct mtd_info_user info;
+    char *tail = NULL;
+
+    if (!data || !size || !erasesize || offset % erasesize) {
+        fprintf(stderr, "Invalid MTD write request\n");
+        goto quit;
+    }
+    if (ioctl(fd, MEMGETINFO, &info) < 0) {
+        perror("MEMGETINFO");
         goto quit;
     }
 
-    if (!mtd_write_block(fd, offset, data, size))
+    // The existing block helpers use signed int offsets and byte counts.
+    size_t rem = size % erasesize;
+    size_t extra = rem ? erasesize - rem : 0;
+    if (erasesize != info.erasesize || offset > info.size ||
+        size > info.size - offset || extra > info.size - offset - size ||
+        offset > INT_MAX || size + extra > INT_MAX - offset) {
+        fprintf(stderr, "Invalid MTD geometry or write range\n");
         goto quit;
-    if (!mtd_verify_block(mtd, fd, offset, data, size))
-        goto quit;
+    }
+
+    size_t full = size - rem;
+    if (rem) {
+        // Preserve the end of a shared NOR block before erasing anything.
+        if (info.type != MTD_NORFLASH) {
+            fprintf(stderr, "Partial MTD writes require NOR flash\n");
+            goto quit;
+        }
+        tail = malloc(erasesize);
+        if (!tail || pread(fd, tail, erasesize, offset + full) !=
+                         (ssize_t)erasesize) {
+            fprintf(stderr, "Cannot preserve final MTD block\n");
+            goto quit;
+        }
+        memcpy(tail, data + full, rem);
+    }
+
+    // Finish each block before exposing the next one to an erase.
+    for (size_t pos = 0; pos < size; pos += erasesize) {
+        int addr = (int)(offset + pos);
+        const char *block = pos < full ? data + pos : tail;
+
+        if (mtd_erase_block(fd, addr, erasesize)) {
+            fprintf(stderr, "Fail to erase +0x%x\n", (unsigned)addr);
+            goto quit;
+        }
+        if (!mtd_write_block(fd, addr, block, erasesize) ||
+            !mtd_verify_block(mtd, fd, addr, block, erasesize))
+            goto quit;
+    }
 
     res = true;
 
 quit:
+    free(tail);
     close(fd);
 
     return res;
